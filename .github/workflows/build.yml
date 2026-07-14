@@ -1,0 +1,60 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24" # Соответствует требованиям из README.md
+
+      - name: Build binaries
+        run: |
+          mkdir -p artifacts
+
+          # --- Windows ---
+          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/minewire-cli-windows-amd64.exe ./src
+          GOOS=windows GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/minewire-cli-windows-arm64.exe ./src
+
+          # --- Linux ---
+          GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/minewire-cli-linux-amd64 ./src
+          GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/minewire-cli-linux-arm64 ./src
+
+          # --- macOS (Darwin) ---
+          GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/minewire-cli-darwin-amd64 ./src
+          GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/minewire-cli-darwin-arm64 ./src
+
+          # --- Android ---
+          # armv8 (arm64), armv7 (32-bit arm), x86_64
+          GOOS=android GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/minewire-cli-android-armv8 ./src
+          GOOS=android GOARCH=arm go build -ldflags="-s -w" -o artifacts/minewire-cli-android-armv7 ./src
+          GOOS=android GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/minewire-cli-android-x86_64 ./src
+
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          sha256sum * > checksums.txt
+
+          echo "Artifacts list:"
+          ls -lh
+          echo
+          echo "Checksums:"
+          cat checksums.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: minewire-cli-all-platforms
+          path: artifacts/*

@@ -13,7 +13,7 @@ proxy_type: "http"
 mode: "fast"
 
 # Sustained upload cap in realistic mode, KB/s (kilobytes, NOT kilobits).
-realistic_bandwidth_kb: 40
+realistic_bandwidth_kb: 128
 
 # Burst allowance in realistic mode, KB.
 realistic_burst_kb: 512
