@@ -1,0 +1,19 @@
+local_port: ":1080"
+server_address: "IP_HERE:25565"
+password: "PASSWORD_HERE"
+# proxy_type: "socks5" или "http"
+proxy_type: "http"
+
+# Tunnel mode - should match the mode your server operator is running.
+# - "fast": no throttling on upload (previous/default behavior).
+# - "realistic": throttles upload to look like a real Minecraft client's
+#   traffic instead of an unlimited pipe. Only useful if the server is also
+#   running in "realistic" mode - matching one throttled direction with one
+#   unthrottled direction doesn't actually buy you anything.
+mode: "fast"
+
+# Sustained upload cap in realistic mode, KB/s (kilobytes, NOT kilobits).
+realistic_bandwidth_kb: 40
+
+# Burst allowance in realistic mode, KB.
+realistic_burst_kb: 512
