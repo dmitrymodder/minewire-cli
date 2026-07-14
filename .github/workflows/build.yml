@@ -41,7 +41,6 @@ jobs:
           # --- Android ---
           # armv8 (arm64), x86_64
           GOOS=android GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/minewire-cli-android-armv8 ./src
-          GOOS=android GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/minewire-cli-android-x86_64 ./src
 
       - name: Generate checksums
         run: |
