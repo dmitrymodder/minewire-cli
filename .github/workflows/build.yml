@@ -18,7 +18,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24" # Соответствует требованиям из README.md
+          go-version: "1.24"
 
       - name: Build binaries
         env:
@@ -39,9 +39,8 @@ jobs:
           GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/minewire-cli-darwin-arm64 ./src
 
           # --- Android ---
-          # armv8 (arm64), armv7 (32-bit arm), x86_64
+          # armv8 (arm64), x86_64
           GOOS=android GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/minewire-cli-android-armv8 ./src
-          GOOS=android GOARCH=arm go build -ldflags="-s -w" -o artifacts/minewire-cli-android-armv7 ./src
           GOOS=android GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/minewire-cli-android-x86_64 ./src
 
       - name: Generate checksums
