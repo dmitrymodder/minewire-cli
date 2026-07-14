@@ -21,6 +21,8 @@ jobs:
           go-version: "1.24" # Соответствует требованиям из README.md
 
       - name: Build binaries
+        env:
+          CGO_ENABLED: 0
         run: |
           mkdir -p artifacts
 
