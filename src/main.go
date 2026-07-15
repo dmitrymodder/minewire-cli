@@ -1,120 +1,87 @@
 package main
 
 import (
+	"flag"
 	"fmt"
-	"log"
-	"net"
-	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"gopkg.in/yaml.v3"
+	"github.com/dmitrymodder/minewire-cli/src/core"
 )
-
-const ClientVersion = "3.3.0"
-
-// Tunnel behavior mode - must match the server's server.yaml `mode` setting
-// for the traffic profile to make sense; the client and server throttle
-// independently, they don't negotiate it.
-const (
-	ModeFast      = "fast"
-	ModeRealistic = "realistic"
-)
-
-// Config structure
-type Config struct {
-	LocalPort     string `yaml:"local_port"`
-	ServerAddress string `yaml:"server_address"`
-	Password      string `yaml:"password"`
-	ProxyType     string `yaml:"proxy_type"` // "socks5" or "http"
-
-	// Tunnel behavior mode: "fast" (default, unrestricted) or "realistic"
-	// (throttled upload to match the server's throttled download).
-	Mode string `yaml:"mode"`
-	// Sustained upload cap in realistic mode, KB/s (kilobytes, not kilobits).
-	RealisticBandwidthKB int `yaml:"realistic_bandwidth_kb"`
-	// Burst allowance in realistic mode, KB.
-	RealisticBurstKB int `yaml:"realistic_burst_kb"`
-}
-
-var cfg Config
 
 func main() {
-	// Handle version flags, same convention as the server binary
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "-v", "--version", "--about":
-			fmt.Printf("Minewire CLI Client v%s\n", ClientVersion)
-			return
-		}
+	var (
+		daemonMode = flag.Bool("daemon", false, "run as a background process controlled via JSON over stdin/stdout")
+		configPath = flag.String("config", "client.yaml", "path to the YAML config file (ignored in -daemon mode, which is configured over stdin instead)")
+		logLevel   = flag.String("log-level", "info", "log level: error, warn, info, debug")
+		showVer    = flag.Bool("version", false, "print version and exit")
+	)
+	flag.BoolVar(showVer, "v", false, "print version and exit (shorthand)")
+	flag.Parse()
+
+	if *showVer {
+		fmt.Printf("Minewire CLI Client v%s\n", core.Version)
+		return
 	}
 
-	// 1. Load Config
-	f, err := os.Open("client.yaml")
+	level, err := core.ParseLevel(*logLevel)
 	if err != nil {
-		log.Fatal("❌ Could not open client.yaml: ", err)
+		fmt.Fprintf(os.Stderr, "warning: %v, defaulting to info\n", err)
+		level = core.LevelInfo
 	}
-	decoder := yaml.NewDecoder(f)
-	if err := decoder.Decode(&cfg); err != nil {
-		log.Fatal("❌ Invalid client.yaml: ", err)
+	logger := core.NewLogger(level)
+
+	if *daemonMode {
+		runDaemon(logger)
+		return
 	}
-	f.Close()
+	runCLI(logger, *configPath)
+}
 
-	applyDefaults()
-
-	fmt.Printf("⛏️  Minewire CLI Client v%s\n", ClientVersion)
-	fmt.Printf("🎯 Mode: %s | %s | Local: %s -> Remote: %s\n", cfg.ProxyType, cfg.Mode, cfg.LocalPort, cfg.ServerAddress)
-	if cfg.Mode == ModeRealistic {
-		fmt.Printf("🐢 Realistic throttling: ~%d KB/s (burst %d KB)\n", cfg.RealisticBandwidthKB, cfg.RealisticBurstKB)
-	}
-
-	// 2. Start Background Tunnel Manager (in tunnel.go)
-	go maintainSession()
-
-	// 3. Start Local Listener
-	if cfg.ProxyType == "http" {
-		startHTTPProxy()
-	} else {
-		startSOCKSProxy()
+// runDaemon puts the process into background-service mode: it no longer
+// reads client.yaml itself. Instead a UI spawns this binary with -daemon and
+// drives it over stdin/stdout with newline-delimited JSON (see core.Daemon
+// for the exact command/event protocol).
+func runDaemon(logger *core.Logger) {
+	logger.Infof("minewire-cli core v%s starting in daemon mode", core.Version)
+	d := core.NewDaemon(logger, os.Stdout)
+	if err := d.Run(os.Stdin); err != nil {
+		logger.Errorf("daemon exited with error: %v", err)
+		os.Exit(1)
 	}
 }
 
-func applyDefaults() {
-	switch cfg.Mode {
-	case ModeFast, ModeRealistic:
-		// valid, keep as-is
-	case "":
-		cfg.Mode = ModeFast
-	default:
-		log.Printf("⚠️  Unknown mode %q in client.yaml, falling back to %q", cfg.Mode, ModeFast)
-		cfg.Mode = ModeFast
-	}
-	if cfg.RealisticBandwidthKB <= 0 {
-		cfg.RealisticBandwidthKB = 40
-	}
-	if cfg.RealisticBurstKB <= 0 {
-		cfg.RealisticBurstKB = 512
-	}
-}
-
-func startSOCKSProxy() {
-	l, err := net.Listen("tcp", cfg.LocalPort)
+// runCLI is the classic behavior: load client.yaml, connect, run until
+// killed. Ctrl+C / SIGTERM now trigger a graceful Stop() instead of the
+// process just being torn down mid-tunnel.
+func runCLI(logger *core.Logger, configPath string) {
+	cfg, err := core.LoadConfigFile(configPath)
 	if err != nil {
-		log.Fatal(err)
+		logger.Errorf("could not open %s: %v", configPath, err)
+		os.Exit(1)
 	}
-	fmt.Println("🔒 Listening for SOCKS5...")
-	for {
-		c, err := l.Accept()
-		if err == nil {
-			go handleSocks(c) // in proxy.go
-		}
-	}
-}
 
-func startHTTPProxy() {
-	server := &http.Server{
-		Addr:    cfg.LocalPort,
-		Handler: http.HandlerFunc(handleHTTP), // in proxy.go
+	engine := core.NewEngine(cfg, logger)
+	if err := engine.Start(); err != nil {
+		logger.Errorf("failed to start: %v", err)
+		os.Exit(1)
 	}
-	fmt.Println("🌐 Listening for HTTP CONNECT...")
-	log.Fatal(server.ListenAndServe())
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	done := make(chan struct{})
+	go func() {
+		engine.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-sigCh:
+		logger.Infof("received shutdown signal")
+		engine.Stop()
+		<-done
+	case <-done:
+	}
 }

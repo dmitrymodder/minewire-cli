@@ -7,6 +7,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
+env:
+  # gomobile bind wants a specific NDK layout; pin one that's known to work
+  # instead of whatever happens to be default on the runner/your machine.
+  ANDROID_NDK_VERSION: "26.3.11579264"
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -20,7 +25,7 @@ jobs:
         with:
           go-version: "1.24"
 
-      - name: Build binaries
+      - name: Build desktop binaries
         env:
           CGO_ENABLED: 0
         run: |
@@ -38,9 +43,36 @@ jobs:
           GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/minewire-cli-darwin-amd64 ./src
           GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/minewire-cli-darwin-arm64 ./src
 
-          # --- Android ---
-          # armv8 (arm64), x86_64
+      - name: Build Android CLI binary
+        env:
+          CGO_ENABLED: 0
+        run: |
+          # Plain cross-compiled binary (e.g. for Termux), separate from the AAR below.
           GOOS=android GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/minewire-cli-android-armv8 ./src
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK
+        run: |
+          echo "y" | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install gomobile
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Android AAR
+        env:
+          CGO_ENABLED: 1
+        run: |
+          gomobile init
+          gomobile bind -o artifacts/libminewire.aar -target=android ./src/mobile
 
       - name: Generate checksums
         run: |

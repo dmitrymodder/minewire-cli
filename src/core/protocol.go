@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"bytes"
@@ -9,7 +9,7 @@ import (
 
 // --- Primitives ---
 
-// ReadVarInt читает VarInt
+// ReadVarInt reads a VarInt.
 func ReadVarInt(r io.ByteReader) (int, error) {
 	var numRead int
 	var result int
@@ -33,7 +33,7 @@ func ReadVarInt(r io.ByteReader) (int, error) {
 	return result, nil
 }
 
-// WriteVarInt пишет VarInt
+// WriteVarInt writes a VarInt.
 func WriteVarInt(w io.Writer, value int) error {
 	for {
 		temp := byte(value & 0x7F)
@@ -51,7 +51,7 @@ func WriteVarInt(w io.Writer, value int) error {
 	return nil
 }
 
-// WriteString пишет строку [Len][Bytes]
+// WriteString writes a string as [Len][Bytes].
 func WriteString(w io.Writer, s string) error {
 	b := []byte(s)
 	if err := WriteVarInt(w, len(b)); err != nil {
@@ -61,15 +61,14 @@ func WriteString(w io.Writer, s string) error {
 	return err
 }
 
-// ReadString читает строку [Len][Bytes]
+// ReadString reads a string as [Len][Bytes].
 func ReadString(r io.Reader) (string, error) {
-	// Для чтения VarInt нам нужен ByteReader.
-	// Если r не реализует его, оборачиваем (но лучше подавать bufio.Reader)
+	// ReadVarInt needs a ByteReader. If r doesn't implement it, wrap it
+	// (slower, but works for simple readers - better to pass a bufio.Reader).
 	var br io.ByteReader
 	if b, ok := r.(io.ByteReader); ok {
 		br = b
 	} else {
-		// Fallback, медленно, но работает для простых reader
 		buf := make([]byte, 1)
 		br = &byteReaderAdapter{r: r, buf: buf}
 	}
@@ -79,19 +78,19 @@ func ReadString(r io.Reader) (string, error) {
 		return "", err
 	}
 
-	// Защита от OOM при чтении строк
+	// Guard against OOM on a malformed/hostile length prefix.
 	if length > 32773 {
 		return "", errors.New("string too long")
 	}
 
-	bytes := make([]byte, length)
-	if _, err := io.ReadFull(r, bytes); err != nil {
+	out := make([]byte, length)
+	if _, err := io.ReadFull(r, out); err != nil {
 		return "", err
 	}
-	return string(bytes), nil
+	return string(out), nil
 }
 
-// Адаптер для Reader -> ByteReader (вспомогательный)
+// byteReaderAdapter adapts a plain io.Reader to io.ByteReader.
 type byteReaderAdapter struct {
 	r   io.Reader
 	buf []byte
@@ -132,27 +131,20 @@ func WriteDouble(w io.Writer, v float64) {
 	binary.Write(w, binary.BigEndian, v)
 }
 
-// WritePacket собирает пакет [Length][ID][Data]
+// WritePacket assembles a packet as [Length][ID][Data].
 func WritePacket(w io.Writer, packetID int, data []byte) error {
 	packetBuffer := new(bytes.Buffer)
 
-	// Пишем ID пакета
 	WriteVarInt(packetBuffer, packetID)
-	// Пишем данные
 	packetBuffer.Write(data)
 
-	// Считаем общую длину
 	length := packetBuffer.Len()
 
-	// Отправляем длину
 	if err := WriteVarInt(w, length); err != nil {
 		return err
 	}
-
-	// Отправляем само тело пакета
 	if _, err := w.Write(packetBuffer.Bytes()); err != nil {
 		return err
 	}
-
 	return nil
 }

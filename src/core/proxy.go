@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"bytes"
@@ -10,7 +10,7 @@ import (
 )
 
 // --- SOCKS5 Handler ---
-func handleSocks(localConn net.Conn) {
+func (e *Engine) handleSocks(localConn net.Conn) {
 	defer localConn.Close()
 	buf := make([]byte, 256)
 
@@ -55,18 +55,17 @@ func handleSocks(localConn net.Conn) {
 	port := binary.BigEndian.Uint16(portBuf)
 	fullDest := fmt.Sprintf("%s:%d", targetAddr, port)
 
-	// Tunnel
-	proxyToTunnel(localConn, fullDest, true)
+	e.proxyToTunnel(localConn, fullDest, true)
 }
 
 // --- HTTP Handler ---
-func handleHTTP(w http.ResponseWriter, r *http.Request) {
+func (e *Engine) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
 		// HTTPS / TCP Tunneling via CONNECT
 		dest := r.Host
 		hijacker, ok := w.(http.Hijacker)
 		if !ok {
-			http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
+			http.Error(w, "hijacking not supported", http.StatusInternalServerError)
 			return
 		}
 		clientConn, _, err := hijacker.Hijack()
@@ -75,32 +74,32 @@ func handleHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Send 200 OK to tell client tunnel is ready
+		// Send 200 OK to tell the client the tunnel is ready
 		clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 
-		proxyToTunnel(clientConn, dest, false) // false = no SOCKS reply needed
+		e.proxyToTunnel(clientConn, dest, false) // false = no SOCKS reply needed
 	} else {
 		// Plain HTTP Proxying (Simplified)
 		// For MVP we only support CONNECT for system-wide proxy usage mostly
-		http.Error(w, "Only CONNECT method supported in this MVP", http.StatusMethodNotAllowed)
+		http.Error(w, "only CONNECT method supported in this MVP", http.StatusMethodNotAllowed)
 	}
 }
 
 // --- Common Logic ---
-func proxyToTunnel(localConn net.Conn, dest string, isSocks bool) {
-	sessionLock.Lock()
-	sess := session
-	sessionLock.Unlock()
+func (e *Engine) proxyToTunnel(localConn net.Conn, dest string, isSocks bool) {
+	sess := e.getSession()
 
 	if sess == nil {
 		if isSocks {
 			localConn.Write([]byte{0x05, 0x01, 0, 1, 0, 0, 0, 0, 0, 0}) // Failure
 		}
+		e.log.Debugf("dropped connection to %s: no active tunnel session", dest)
 		return
 	}
 
 	stream, err := sess.Open()
 	if err != nil {
+		e.log.Warnf("failed to open stream for %s: %v", dest, err)
 		return
 	}
 	defer stream.Close()

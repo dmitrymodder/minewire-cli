@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"bufio"
@@ -9,59 +9,56 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/hashicorp/yamux"
 )
 
-// --- PROTOCOL CONSTANTS ---
+// --- PROTOCOL CONSTANTS --- (must stay in sync with the server)
 const (
-	PROTOCOL_VERSION      = 773 // 1.21.10
-	PID_SB_Handshake      = 0x00
-	PID_SB_LoginStart     = 0x00
-	PID_SB_ClientSettings = 0x08
-	PID_SB_PluginMsg      = 0x0D
-	PID_SB_PlayerPos      = 0x14
-	PID_SB_KeepAlive      = 0x15
+	protocolVersion     = 773 // 1.21.10
+	pidSBHandshake      = 0x00
+	pidSBLoginStart     = 0x00
+	pidSBClientSettings = 0x08
+	pidSBPluginMsg      = 0x0D
+	pidSBPlayerPos      = 0x14
+	pidSBKeepAlive      = 0x15
 
-	PID_CB_LoginSuccess = 0x02
-	PID_CB_JoinGame     = 0x29
-	PID_CB_KeepAlive    = 0x24
-	PID_CB_PlayerPos    = 0x3E
-	PID_CB_ChunkData    = 0x25
+	pidCBKeepAlive = 0x24
+	pidCBChunkData = 0x25
 )
 
-var (
-	session         *yamux.Session
-	sessionLock     sync.Mutex
-	lastKeepAliveID int64
-	keepAliveLock   sync.Mutex
-)
-
-func maintainSession() {
+func (e *Engine) maintainSession() {
 	backoff := 3 * time.Second
 	const maxBackoff = 30 * time.Second
 
 	for {
-		sessionLock.Lock()
-		needsConnect := session == nil || session.IsClosed()
-		sessionLock.Unlock()
+		select {
+		case <-e.ctx.Done():
+			return
+		default:
+		}
+
+		sess := e.getSession()
+		needsConnect := sess == nil || sess.IsClosed()
 
 		if needsConnect {
-			s, err := connectToServer()
+			s, err := e.connectToServer()
 			if err == nil {
-				sessionLock.Lock()
-				session = s
-				sessionLock.Unlock()
-				fmt.Println("✅ Connected & Logged in as Player!")
+				e.setSession(s)
+				e.setLastErr(nil)
+				e.log.Infof("connected and logged in")
 				backoff = 3 * time.Second // reset after a successful connect
 			} else {
-				fmt.Printf("❌ Connect fail: %v (retrying in %s)\n", err, backoff)
-				time.Sleep(backoff)
+				e.setLastErr(err)
+				e.log.Errorf("connect failed: %v (retrying in %s)", err, backoff)
+				select {
+				case <-e.ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
 				if backoff < maxBackoff {
 					backoff *= 2
 					if backoff > maxBackoff {
@@ -71,13 +68,18 @@ func maintainSession() {
 				continue
 			}
 		}
-		time.Sleep(3 * time.Second)
+
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
 	}
 }
 
-func connectToServer() (*yamux.Session, error) {
+func (e *Engine) connectToServer() (*yamux.Session, error) {
 	d := net.Dialer{Timeout: 10 * time.Second}
-	conn, err := d.Dial("tcp", cfg.ServerAddress)
+	conn, err := d.Dial("tcp", e.cfg.ServerAddress)
 	if err != nil {
 		return nil, err
 	}
@@ -89,20 +91,20 @@ func connectToServer() (*yamux.Session, error) {
 	}
 
 	// 1. Handshake
-	h := sha256.Sum256([]byte(cfg.Password))
+	h := sha256.Sum256([]byte(e.cfg.Password))
 	username := "Player" + hex.EncodeToString(h[:])[:8]
 
 	buf := new(bytes.Buffer)
-	WriteVarInt(buf, PROTOCOL_VERSION)
+	WriteVarInt(buf, protocolVersion)
 	WriteString(buf, "127.0.0.1")
 	buf.Write([]byte{0x63, 0xDD})
 	WriteVarInt(buf, 2)
-	WritePacket(conn, PID_SB_Handshake, buf.Bytes())
+	WritePacket(conn, pidSBHandshake, buf.Bytes())
 
 	// 2. Login Start
 	buf.Reset()
 	WriteString(buf, username)
-	WritePacket(conn, PID_SB_LoginStart, buf.Bytes())
+	WritePacket(conn, pidSBLoginStart, buf.Bytes())
 
 	// 3. Consume packets sent by the server before the tunnel starts.
 	// The current server (handler.go/startDeepCoverSession) sends THREE
@@ -123,8 +125,7 @@ func connectToServer() (*yamux.Session, error) {
 			conn.Close()
 			return nil, err
 		}
-		_, err = io.ReadFull(reader, make([]byte, l))
-		if err != nil {
+		if _, err := io.ReadFull(reader, make([]byte, l)); err != nil {
 			conn.Close()
 			return nil, err
 		}
@@ -142,25 +143,25 @@ func connectToServer() (*yamux.Session, error) {
 	WriteVarInt(buf, 1)
 	WriteBool(buf, false)
 	WriteBool(buf, true)
-	WritePacket(conn, PID_SB_ClientSettings, buf.Bytes())
+	WritePacket(conn, pidSBClientSettings, buf.Bytes())
 
 	// 5. Setup Tunnel
-	key := sha256.Sum256([]byte(cfg.Password))
+	key := sha256.Sum256([]byte(e.cfg.Password))
 	block, _ := aes.NewCipher(key[:])
 	aead, _ := cipher.NewGCM(block)
 
 	pr, pw := io.Pipe()
-	mc := &MinecraftConn{
+	mc := &minecraftConn{
 		conn:      conn,
 		r:         pr,
 		w:         pw,
 		aead:      aead,
 		rawReader: reader,
-		bucket:    newThrottleBucket(), // nil in fast mode - no throttling
+		bucket:    newThrottleBucket(e.cfg), // nil in fast mode - no throttling
 	}
 
-	go startBackgroundNoise(conn)
-	go startReaderLoop(mc, pw, conn, aead)
+	go e.startBackgroundNoise(conn)
+	go e.startReaderLoop(mc, pw, conn, aead)
 
 	conf := yamux.DefaultConfig()
 	conf.KeepAliveInterval = 30 * time.Second
@@ -170,7 +171,7 @@ func connectToServer() (*yamux.Session, error) {
 	return yamux.Client(mc, conf)
 }
 
-func startBackgroundNoise(conn net.Conn) {
+func (e *Engine) startBackgroundNoise(conn net.Conn) {
 	posTicker := time.NewTicker(1 * time.Second)
 	kaTicker := time.NewTicker(5 * time.Second)
 	defer posTicker.Stop()
@@ -178,28 +179,34 @@ func startBackgroundNoise(conn net.Conn) {
 	posX, posY, posZ := 100.5, 64.0, 100.5
 	for {
 		select {
+		case <-e.ctx.Done():
+			return
 		case <-posTicker.C:
-			jitter := (float64(time.Now().UnixNano()%100) / 5000.0)
+			jitter := float64(time.Now().UnixNano()%100) / 5000.0
 			b := new(bytes.Buffer)
 			WriteDouble(b, posX+jitter)
 			WriteDouble(b, posY)
 			WriteDouble(b, posZ+jitter)
 			WriteBool(b, true)
-			WritePacket(conn, PID_SB_PlayerPos, b.Bytes())
+			if WritePacket(conn, pidSBPlayerPos, b.Bytes()) != nil {
+				return
+			}
 		case <-kaTicker.C:
-			keepAliveLock.Lock()
-			idToSend := lastKeepAliveID
-			keepAliveLock.Unlock()
+			e.kaLock.Lock()
+			idToSend := e.lastKeepAliveID
+			e.kaLock.Unlock()
 			if idToSend != 0 {
 				b := new(bytes.Buffer)
 				WriteLong(b, idToSend)
-				WritePacket(conn, PID_SB_KeepAlive, b.Bytes())
+				if WritePacket(conn, pidSBKeepAlive, b.Bytes()) != nil {
+					return
+				}
 			}
 		}
 	}
 }
 
-func startReaderLoop(mc *MinecraftConn, pw *io.PipeWriter, conn net.Conn, aead cipher.AEAD) {
+func (e *Engine) startReaderLoop(mc *minecraftConn, pw *io.PipeWriter, conn net.Conn, aead cipher.AEAD) {
 	defer pw.Close()
 	defer conn.Close()
 	var r io.ByteReader
@@ -219,15 +226,14 @@ func startReaderLoop(mc *MinecraftConn, pw *io.PipeWriter, conn net.Conn, aead c
 		}
 
 		data := make([]byte, l)
-		_, err = io.ReadFull(mc.rawReader, data)
-		if err != nil {
+		if _, err := io.ReadFull(mc.rawReader, data); err != nil {
 			return
 		}
 
 		pBuf := bytes.NewBuffer(data)
 		pid, _ := ReadVarInt(pBuf)
 
-		if pid == PID_CB_ChunkData {
+		if pid == pidCBChunkData {
 			// Structure: X(4) + Z(4) + NBT(Heightmaps) + Size(VarInt) + Data
 			if pBuf.Len() < 8 {
 				continue
@@ -259,13 +265,13 @@ func startReaderLoop(mc *MinecraftConn, pw *io.PipeWriter, conn net.Conn, aead c
 				pw.Write(pt)
 			}
 
-		} else if pid == PID_CB_KeepAlive {
+		} else if pid == pidCBKeepAlive {
 			var kId int64
 			if pBuf.Len() >= 8 {
 				binary.Read(pBuf, binary.BigEndian, &kId)
-				keepAliveLock.Lock()
-				lastKeepAliveID = kId
-				keepAliveLock.Unlock()
+				e.kaLock.Lock()
+				e.lastKeepAliveID = kId
+				e.kaLock.Unlock()
 			}
 		}
 		// Any other CB packet (e.g. Time Update) is intentionally ignored here -
@@ -309,7 +315,7 @@ func skipNBTPayload(r *bytes.Buffer, tagType byte) error {
 		l := int(int32(binary.BigEndian.Uint32(r.Next(4))))
 		r.Next(l)
 	case 8: // String
-		l := int(uint16(binary.BigEndian.Uint16(r.Next(2))))
+		l := int(binary.BigEndian.Uint16(r.Next(2)))
 		r.Next(l)
 	case 9: // List
 		subType, _ := r.ReadByte()
@@ -323,7 +329,6 @@ func skipNBTPayload(r *bytes.Buffer, tagType byte) error {
 			if subType == 0 {
 				break
 			} // TAG_End
-			// Name
 			nLen := int(binary.BigEndian.Uint16(r.Next(2)))
 			r.Next(nLen)
 			skipNBTPayload(r, subType)
@@ -338,7 +343,11 @@ func skipNBTPayload(r *bytes.Buffer, tagType byte) error {
 	return nil
 }
 
-type MinecraftConn struct {
+// minecraftConn wraps the raw TCP connection as a net.Conn that yamux can
+// run over: writes get AES-GCM sealed and wrapped in a plugin-message
+// packet (optionally throttled), reads come from the decrypted pipe fed by
+// startReaderLoop.
+type minecraftConn struct {
 	conn      net.Conn
 	r         *io.PipeReader
 	w         *io.PipeWriter
@@ -347,8 +356,8 @@ type MinecraftConn struct {
 	bucket    *tokenBucket // nil in fast mode; set in realistic mode
 }
 
-func (mc *MinecraftConn) Read(b []byte) (int, error) { return mc.r.Read(b) }
-func (mc *MinecraftConn) Write(b []byte) (int, error) {
+func (mc *minecraftConn) Read(b []byte) (int, error) { return mc.r.Read(b) }
+func (mc *minecraftConn) Write(b []byte) (int, error) {
 	// Throttle upload to match the server's throttled download in realistic
 	// mode (no-op when mc.bucket is nil, i.e. fast mode).
 	mc.bucket.WaitN(len(b))
@@ -359,15 +368,14 @@ func (mc *MinecraftConn) Write(b []byte) (int, error) {
 	buf := new(bytes.Buffer)
 	WriteString(buf, "minecraft:brand")
 	buf.Write(encrypted)
-	err := WritePacket(mc.conn, PID_SB_PluginMsg, buf.Bytes())
-	if err != nil {
+	if err := WritePacket(mc.conn, pidSBPluginMsg, buf.Bytes()); err != nil {
 		return 0, err
 	}
 	return len(b), nil
 }
-func (mc *MinecraftConn) Close() error                       { return mc.conn.Close() }
-func (mc *MinecraftConn) LocalAddr() net.Addr                { return mc.conn.LocalAddr() }
-func (mc *MinecraftConn) RemoteAddr() net.Addr               { return mc.conn.RemoteAddr() }
-func (mc *MinecraftConn) SetDeadline(t time.Time) error      { return mc.conn.SetDeadline(t) }
-func (mc *MinecraftConn) SetReadDeadline(t time.Time) error  { return mc.conn.SetReadDeadline(t) }
-func (mc *MinecraftConn) SetWriteDeadline(t time.Time) error { return mc.conn.SetWriteDeadline(t) }
+func (mc *minecraftConn) Close() error                       { return mc.conn.Close() }
+func (mc *minecraftConn) LocalAddr() net.Addr                { return mc.conn.LocalAddr() }
+func (mc *minecraftConn) RemoteAddr() net.Addr               { return mc.conn.RemoteAddr() }
+func (mc *minecraftConn) SetDeadline(t time.Time) error      { return mc.conn.SetDeadline(t) }
+func (mc *minecraftConn) SetReadDeadline(t time.Time) error  { return mc.conn.SetReadDeadline(t) }
+func (mc *minecraftConn) SetWriteDeadline(t time.Time) error { return mc.conn.SetWriteDeadline(t) }
