@@ -11,7 +11,7 @@ import (
 )
 
 // Version is the core library / CLI version.
-const Version = "3.3.0"
+const Version = "26.7.3"
 
 // Status is a snapshot of the engine's current state, safe to serialize
 // (e.g. to JSON for a UI, or over the daemon IPC protocol).
