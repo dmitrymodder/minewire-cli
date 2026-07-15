@@ -72,7 +72,7 @@ jobs:
           CGO_ENABLED: 1
         run: |
           gomobile init
-          gomobile bind -o artifacts/libminewire.aar -target=android ./src/mobile
+          gomobile bind -o artifacts/libminewire.aar -target=android -androidapi 21 ./src/mobile
 
       - name: Generate checksums
         run: |
